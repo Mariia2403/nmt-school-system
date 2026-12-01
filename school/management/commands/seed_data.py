@@ -10,7 +10,8 @@ the school year starts on 1 September, past lessons are "held",
 future lessons are "planned".
 
 The size is like a real school: about 300 students, 30 groups, 10 teachers,
-all NMT subjects. Most families pay on time, about 10% are late.
+all NMT subjects. Most families pay on time, about 10% are late (for one month only),
+a few new students came this week and have not paid yet (less than 7 days).
 """
 import random
 from datetime import date, datetime, time, timedelta
@@ -31,6 +32,7 @@ from school.models import (
 LESSON_MINUTES = 90  # one lesson lasts 1.5 hours
 
 STUDENTS_COUNT = 300
+NEW_STUDENTS_COUNT = 4  # came this week, first invoice not paid yet (grace period)
 
 # Surnames without gender forms, so they fit both boys and girls
 LAST_NAMES = [
@@ -299,22 +301,26 @@ class Command(BaseCommand):
         self.students = []
         self.skill = {}  # student id -> "level" of the student, used for test scores
         for _ in range(STUDENTS_COUNT):
-            last_name = random.choice(LAST_NAMES)
-            is_girl = random.random() < 0.55
-            first_name = random.choice(GIRL_NAMES if is_girl else BOY_NAMES)
-            if random.random() < 0.7:
-                parent = f"{last_name} {random.choice(MOTHER_NAMES)}"
-            else:
-                parent = f"{last_name} {random.choice(FATHER_NAMES)}"
-            student = Student.objects.create(
-                last_name=last_name, first_name=first_name, phone=phone(),
-                # About 6% are graduates of past years: the class is empty
-                grade=None if random.random() < 0.06 else random.choice([10, 11, 11, 11, 11]),
-                parent_name=parent, parent_phone=phone(),
-                registered_at=self.year_start - timedelta(days=random.randint(0, 25)),
-            )
-            self.students.append(student)
-            self.skill[student.id] = random.randint(120, 185)
+            self.students.append(self.new_student(self.year_start - timedelta(days=random.randint(0, 25))))
+
+    def new_student(self, registered_at):
+        """One random student with a parent. Also gives the student a "level" for test scores."""
+        last_name = random.choice(LAST_NAMES)
+        is_girl = random.random() < 0.55
+        first_name = random.choice(GIRL_NAMES if is_girl else BOY_NAMES)
+        if random.random() < 0.7:
+            parent = f"{last_name} {random.choice(MOTHER_NAMES)}"
+        else:
+            parent = f"{last_name} {random.choice(FATHER_NAMES)}"
+        student = Student.objects.create(
+            last_name=last_name, first_name=first_name, phone=phone(),
+            # About 6% are graduates of past years: the class is empty
+            grade=None if random.random() < 0.06 else random.choice([10, 11, 11, 11, 11]),
+            parent_name=parent, parent_phone=phone(),
+            registered_at=registered_at,
+        )
+        self.skill[student.id] = random.randint(120, 185)
+        return student
 
     def free_group(self, subject_name, taken, busy):
         """A group of the subject with a free place, at a time when the student is free.
@@ -417,6 +423,33 @@ class Command(BaseCommand):
             contract.resume(date(self.year_start.year, 10, 27))
         for contract in self.contracts:
             contract.refresh_from_db()
+
+        self.create_new_students(taken, standard)
+
+    def create_new_students(self, taken, tariff):
+        """A few students who came THIS week (not from the 1st day of the month).
+        Their first invoice has the due date = their first lesson day, a few days ago.
+        They have not paid yet, but less than 7 days passed: this is the "grace period",
+        so they are NOT on the page "До дзвінка" and have no "Без допуску"."""
+        self.new_ids = set()
+        groups = [g for g in self.groups if g.start_date < self.today and g.end_date > self.today]
+        random.shuffle(groups)
+        for group in groups:
+            if len(self.new_ids) == NEW_STUDENTS_COUNT:
+                break
+            if taken[group.id] >= group.max_students:
+                continue
+            weekdays = {day for day, _ in group.slot_keys}
+            # The last lesson day of the group 1-6 days ago: the first lesson of the new student
+            first_day = next((self.today - timedelta(days=k) for k in range(1, 7)
+                              if (self.today - timedelta(days=k)).isoweekday() in weekdays), None)
+            if first_day is None:
+                continue
+            student = self.new_student(first_day - timedelta(days=random.randint(1, 3)))
+            self.students.append(student)
+            self.new_ids.add(student.id)
+            self.enroll(student, [group], tariff, taken, plan=Contract.PaymentPlan.MONTHLY,
+                        discount=Decimal("0"), start=first_day)
 
     def members_on(self, group, day):
         """Students who studied in the group on this day (not on a pause)."""
@@ -601,22 +634,41 @@ class Command(BaseCommand):
     def create_invoices_and_payments(self):
         """The invoices already exist (Contract.save() creates them). Here we only add payments
         for invoices whose due date has come; future invoices stay unpaid.
-        Every family has its own habit: most pay on time, about 10% are late, a few pay a part."""
+
+        Every family has its own habit: most pay on time, about 10% are late, a few pay a part.
+        A late family owes for ONE month only: the last invoice that is already overdue
+        (more than 7 days after the due date). Everything before it is paid.
+        If they were late for 2-3 months, in real life the administrator would already
+        put the student on a pause or mark "Учень пішов" - so we do not create such debts.
+        Prepaid families (one invoice for the whole course) always paid: they pay before the start.
+        New students of this week have not paid yet (grace period, see create_new_students)."""
+        from school.views import overdue_limit  # the same 7-day rule as on the pages
+
+        limit = overdue_limit(self.today)
         habit = {}
         for student in self.students:
             if student.id in self.demo_ids:
                 habit[student.id] = "good"
+            elif student.id in self.new_ids:
+                habit[student.id] = "new"
             else:
                 habit[student.id] = random.choices(["good", "late", "partial"], weights=[90, 7, 3])[0]
         for contract in self.contracts:
+            kind = habit[contract.student_id]
+            if kind == "new":
+                continue  # the first invoice is in the grace period, not paid yet
             due = [i for i in contract.invoices.order_by("period_month") if i.due_date <= self.today]
-            for number, invoice in enumerate(due):
-                is_last = number == len(due) - 1
-                kind = habit[contract.student_id]
-                if kind == "late" and is_last:
-                    continue  # the last invoice is not paid yet -> overdue, "Без допуску"
-                part = Decimal("0.5") if kind == "partial" and is_last else Decimal("1")
-                self.pay(invoice, part)
+            debt_month = None
+            if (kind in ("late", "partial") and contract.payment_plan == Contract.PaymentPlan.MONTHLY
+                    and contract.status == Contract.Status.ACTIVE):
+                overdue = [i for i in due if i.due_date < limit]
+                debt_month = overdue[-1].period_month if overdue else None
+            for invoice in due:
+                if debt_month is None or invoice.period_month < debt_month:
+                    self.pay(invoice, Decimal("1"))
+                elif invoice.period_month == debt_month and kind == "partial":
+                    self.pay(invoice, Decimal("0.5"))  # paid only half -> the rest is overdue
+                # debt_month for "late" and newer invoices (still in the grace period): not paid
 
     def pay(self, invoice, part):
         # Most families pay a few days before or after the due date
